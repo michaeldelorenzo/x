@@ -15,6 +15,7 @@ func resetShutdown(t *testing.T) {
 	reset := func() {
 		shutdownMu.Lock()
 		shutdownFuncs = nil
+		shutdownDone = nil
 		shutdownMu.Unlock()
 	}
 	reset()
@@ -141,4 +142,83 @@ func TestConcurrentShutdownWaitsForInFlightFlush(t *testing.T) {
 	close(release)
 	assert.NoError(t, <-first)
 	assert.NoError(t, <-second)
+}
+
+func TestShutdownFuncMayCallShutdown(t *testing.T) {
+	resetShutdown(t)
+
+	inner := make(chan error, 1)
+	RegisterShutdown(func(ctx context.Context) error {
+		// Reentrant call with the ctx it was given must not deadlock.
+		inner <- Shutdown(ctx)
+		return nil
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- Shutdown(context.Background()) }()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+		assert.NoError(t, <-inner)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown deadlocked when a shutdown func called it")
+	}
+}
+
+func TestOverlappingShutdownHonorsContext(t *testing.T) {
+	resetShutdown(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	RegisterShutdown(func(context.Context) error {
+		close(started)
+		<-release
+		return nil
+	})
+
+	first := make(chan error, 1)
+	go func() { first <- Shutdown(context.Background()) }()
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, Shutdown(ctx), context.DeadlineExceeded)
+
+	close(release)
+	assert.NoError(t, <-first)
+}
+
+func TestShutdownRunsFuncsRegisteredDuringInFlightRun(t *testing.T) {
+	resetShutdown(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	RegisterShutdown(func(context.Context) error {
+		close(started)
+		<-release
+		return nil
+	})
+
+	first := make(chan error, 1)
+	go func() { first <- Shutdown(context.Background()) }()
+	<-started
+
+	lateRan := make(chan struct{})
+	RegisterShutdown(func(context.Context) error {
+		close(lateRan)
+		return nil
+	})
+
+	second := make(chan error, 1)
+	go func() { second <- Shutdown(context.Background()) }()
+
+	close(release)
+	assert.NoError(t, <-first)
+	assert.NoError(t, <-second)
+	select {
+	case <-lateRan:
+	default:
+		t.Fatal("func registered during an in-flight Shutdown was not run by the overlapping call")
+	}
 }

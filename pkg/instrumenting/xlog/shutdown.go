@@ -8,14 +8,19 @@ import (
 )
 
 var (
-	// shutdownMu guards shutdownFuncs.
+	// shutdownMu guards shutdownFuncs and shutdownDone.
 	shutdownMu    sync.Mutex
 	shutdownFuncs []func(context.Context) error
 
-	// shutdownRunMu is held for the whole of Shutdown, so a concurrent call
-	// waits for an in-flight flush instead of returning early.
-	shutdownRunMu sync.Mutex
+	// shutdownDone is non-nil while a Shutdown call is running its funcs,
+	// and is closed when it finishes. Overlapping calls wait on it.
+	shutdownDone chan struct{}
 )
+
+// inShutdownKey marks the context passed to shutdown funcs, so a func that
+// calls Shutdown with that context returns at once instead of waiting on the
+// Shutdown call that is running it.
+type inShutdownKey struct{}
 
 // RegisterShutdown registers fn to be run by Shutdown, e.g. the shutdown func
 // returned by xlog/otel.NewCore. It is safe for concurrent use. Nil funcs are
@@ -36,21 +41,52 @@ func RegisterShutdown(fn func(context.Context) error) {
 //
 // Each registered func runs at most once: Shutdown removes the funcs it runs,
 // so a second call is a no-op that returns nil unless new funcs have been
-// registered since. Concurrent calls are serialized: a call that overlaps an
-// in-flight Shutdown waits for it to finish before returning. A func that
-// panics does not stop the others; its panic is returned as an error.
+// registered since. A call that overlaps an in-flight Shutdown waits for it
+// to finish (or for its own ctx to be done, returning ctx.Err()) before
+// returning. A func that panics does not stop the others; its panic is
+// returned as an error. A registered func may itself call Shutdown with the
+// ctx it was given: that call returns nil at once rather than deadlocking.
 //
 // Call it once at the end of main, typically with defer xlog.Shutdown(ctx),
 // so buffered logs are flushed before exit.
 func Shutdown(ctx context.Context) error {
-	shutdownRunMu.Lock()
-	defer shutdownRunMu.Unlock()
+	if ctx.Value(inShutdownKey{}) != nil {
+		// Called from a shutdown func: the outer call is already running.
+		return nil
+	}
 
-	shutdownMu.Lock()
-	funcs := shutdownFuncs
-	shutdownFuncs = nil
-	shutdownMu.Unlock()
+	for {
+		shutdownMu.Lock()
+		if done := shutdownDone; done != nil {
+			shutdownMu.Unlock()
+			select {
+			case <-done:
+				// Run anything registered since, then return.
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 
+		funcs := shutdownFuncs
+		shutdownFuncs = nil
+		done := make(chan struct{})
+		shutdownDone = done
+		shutdownMu.Unlock()
+
+		err := runShutdownFuncs(context.WithValue(ctx, inShutdownKey{}, true), funcs)
+
+		shutdownMu.Lock()
+		shutdownDone = nil
+		close(done)
+		shutdownMu.Unlock()
+
+		return err
+	}
+}
+
+// runShutdownFuncs runs funcs in reverse order and joins their errors.
+func runShutdownFuncs(ctx context.Context, funcs []func(context.Context) error) error {
 	var errs []error
 	for i := len(funcs) - 1; i >= 0; i-- {
 		if err := runShutdownFunc(ctx, funcs[i]); err != nil {
