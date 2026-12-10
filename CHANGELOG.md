@@ -1,3 +1,9 @@
+## [1.2.2](https://github.com/michaeldelorenzo/x/compare/v1.2.1...v1.2.2) (2026-12-10)
+
+### Bug Fixes
+
+* **deps:** bump go.opentelemetry.io/otel/sdk from 1.46.0 to 1.47.0 ([#18](https://github.com/michaeldelorenzo/x/issues/18)) ([f5d1b52](https://github.com/michaeldelorenzo/x/commit/f5d1b5208213bf3d531c7d8ef3aea2519399db2a))
+
 ## [1.2.1](https://github.com/michaeldelorenzo/x/compare/v1.2.0...v1.2.1) (2026-12-10)
 
 ### Bug Fixes
