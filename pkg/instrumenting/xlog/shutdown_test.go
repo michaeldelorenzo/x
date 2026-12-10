@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -89,4 +90,55 @@ func TestRegisterShutdownConcurrent(t *testing.T) {
 	shutdownMu.Unlock()
 	assert.Equal(t, 50, n)
 	assert.NoError(t, Shutdown(context.Background()))
+}
+
+func TestShutdownContinuesAfterPanic(t *testing.T) {
+	resetShutdown(t)
+
+	var ran []int
+	RegisterShutdown(func(context.Context) error {
+		ran = append(ran, 1)
+		return nil
+	})
+	RegisterShutdown(func(context.Context) error {
+		panic("boom")
+	})
+	RegisterShutdown(func(context.Context) error {
+		ran = append(ran, 3)
+		return nil
+	})
+
+	var err error
+	assert.NotPanics(t, func() { err = Shutdown(context.Background()) })
+	assert.Equal(t, []int{3, 1}, ran)
+	assert.ErrorContains(t, err, "shutdown func panicked: boom")
+}
+
+func TestConcurrentShutdownWaitsForInFlightFlush(t *testing.T) {
+	resetShutdown(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	RegisterShutdown(func(context.Context) error {
+		close(started)
+		<-release
+		return nil
+	})
+
+	first := make(chan error, 1)
+	go func() { first <- Shutdown(context.Background()) }()
+	<-started
+
+	second := make(chan error, 1)
+	go func() { second <- Shutdown(context.Background()) }()
+
+	select {
+	case <-second:
+		t.Fatal("second Shutdown returned while the first was still flushing")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	assert.NoError(t, <-first)
+	assert.NoError(t, <-second)
 }
