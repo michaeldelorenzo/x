@@ -216,7 +216,7 @@ func makeDBSegment(ctx context.Context) {
 - `nil` entries are ignored, so cores can be appended conditionally.
 - The logger is built by the first `xlog.Init` call only. Pass `ExtraCores` to that call: cores passed to a later `Init` are ignored, with a warning on stderr.
 
-Some sinks buffer records. `zap.Logger.Sync()` does not flush those buffers, so register their shutdown funcs with `xlog.RegisterShutdown` and call `xlog.Shutdown` before the process exits. `Shutdown` runs the registered funcs in reverse registration order, runs each one at most once, and returns their errors joined.
+Some sinks buffer records and need to be shut down before the process exits. `zap.Logger.Sync()` calls each core's `Sync`, which flushes buffered records for the OTLP core, but nothing shuts the exporter down. Register each sink's shutdown func with `xlog.RegisterShutdown` and call `xlog.Shutdown` before exit: it flushes what is left and stops the exporter. `Shutdown` runs the registered funcs in reverse registration order, runs each one at most once, and returns their errors joined.
 
 ## OpenTelemetry (OTLP) logs
 
@@ -242,7 +242,7 @@ func main() {
 		EndpointURL:    "https://otlp.example.com/v1/logs",
 		Headers:        map[string]string{"Authorization": "Bearer " + os.Getenv("OTLP_TOKEN")},
 		ServiceName:    "my-service",
-		ServiceVersion: version,
+		ServiceVersion: "1.4.2",
 		Environment:    "production",
 		Level:          zapcore.InfoLevel,
 	})
@@ -260,11 +260,9 @@ func main() {
 	xlog.Init(&xlog.Config{
 		AppName: "my-service",
 		Level:   "info",
-		// The single upstream provider still works alongside extra cores.
-		Provider:    xlog.ProviderSentry,
-		Sentry:      sentryConf,
-		LogUpstream: true,
-		ExtraCores:  extraCores,
+		// Provider and LogUpstream (New Relic, Sentry) still work as before
+		// and can be set alongside ExtraCores.
+		ExtraCores: extraCores,
 	})
 
 	xlog.L().Infow("started", "port", 8080)
@@ -273,10 +271,11 @@ func main() {
 
 Configuration notes:
 
-- `EndpointURL` is the full URL of the logs endpoint, including the path. If it has no path, `/v1/logs` is used. An `http://` URL disables TLS, which is only meant for local collectors.
+- `EndpointURL` is the full URL of the logs endpoint, including the path. If it has no path, `/v1/logs` is used. An `http://` URL disables TLS for any host, which suits a local or in-cluster collector. `Headers`, including any token, are then sent in plaintext, so use `https://` for anything that crosses an untrusted network.
 - Put credentials in `Headers`. `NewCore` rejects URLs that contain a query string or `user:password@`, because those end up in proxy and CDN access logs.
 - `ServiceName`, `ServiceVersion` and `Environment` become the `service.name`, `service.version` and `deployment.environment.name` resource attributes. `Attributes` adds more resource attributes. The SDK defaults, including `OTEL_RESOURCE_ATTRIBUTES`, are merged in underneath.
 - `EndpointURL` and `Headers` override the `OTEL_EXPORTER_OTLP_*` environment variables. TLS always follows the `EndpointURL` scheme, so `OTEL_EXPORTER_OTLP_INSECURE` cannot downgrade an `https://` endpoint to plaintext.
+- The exporter does not follow HTTP redirects, because Go would forward the `Authorization` header on a same-host redirect even from `https` to `http`. A redirect is reported as a failed export. The exporter's HTTP client is built by `xlog/otel`, so `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_CERTIFICATE` are not used: set `ExportTimeout` instead (default 10 seconds).
 - `ExportInterval`, `ExportTimeout`, `MaxQueueSize` and `MaxBatchSize` tune batching. Zero values use the SDK defaults.
 - `Panic` and `Fatal` entries are flushed immediately (with a 2 second timeout), so they are exported even though the process is about to exit. Other entries, `DPanic` included, are exported in batches.
 - The OTel `LoggerProvider` is kept private to the core. The package never sets global OTel state. Export errors go to the OTel error handler, which writes to stderr by default.
