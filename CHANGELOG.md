@@ -1,3 +1,9 @@
+## [1.2.1](https://github.com/michaeldelorenzo/x/compare/v1.2.0...v1.2.1) (2026-12-10)
+
+### Bug Fixes
+
+* **deps:** bump go.opentelemetry.io/otel/trace from 1.46.0 to 1.47.0 ([#17](https://github.com/michaeldelorenzo/x/issues/17)) ([8f9d0f3](https://github.com/michaeldelorenzo/x/commit/8f9d0f3c2d3b2619524a51cd9bbe263849b37fdf))
+
 ## [1.2.0](https://github.com/michaeldelorenzo/x/compare/v1.1.7...v1.2.0) (2026-12-10)
 
 ### Features
