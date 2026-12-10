@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -15,8 +16,9 @@ import (
 	"github.com/michaeldelorenzo/x/pkg/instrumenting/xlog/types"
 )
 
-// isInit maintains logger init state
-var isInit bool
+// isInit maintains logger init state. It is atomic because Init and L may be
+// called concurrently.
+var isInit atomic.Bool
 
 // config maintains a valid configuration state
 var config *Config
@@ -83,7 +85,7 @@ type Config struct {
 func setLogger(conf *Config) *zap.SugaredLogger {
 	// The logger is built only once, so cores passed to a later Init are
 	// never used. Say so rather than silently dropping a log sink.
-	if isInit && len(conf.ExtraCores) > 0 {
+	if isInit.Load() && len(conf.ExtraCores) > 0 {
 		log.Println("WARN: xlog is already initialized; ignoring ExtraCores passed to this Init call")
 	}
 
@@ -128,7 +130,7 @@ func setLogger(conf *Config) *zap.SugaredLogger {
 			conf.GitHash,
 		)
 
-		isInit = true
+		isInit.Store(true)
 	})
 
 	//: If our log level is SilentLevel, we will append a custom hook to our logger.

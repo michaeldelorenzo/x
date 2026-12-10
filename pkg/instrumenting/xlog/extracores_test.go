@@ -21,7 +21,7 @@ func resetGlobalLogger(t *testing.T) {
 
 	reset := func() {
 		initOnce = sync.Once{}
-		isInit = false
+		isInit.Store(false)
 		config = nil
 		logger = nil
 	}
@@ -171,4 +171,21 @@ func TestInitAgainWithExtraCoresWarns(t *testing.T) {
 
 	L().Info("hello")
 	assert.Zero(t, logs.Len(), "cores passed to a later Init are not used")
+}
+
+func TestConcurrentInit(t *testing.T) {
+	resetGlobalLogger(t)
+
+	// Run with -race: concurrent Init calls read the init state (to warn
+	// about ignored ExtraCores) while the winning call writes it.
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			Init(&Config{AppName: "svc", Level: "info", ExtraCores: []zapcore.Core{zapcore.NewNopCore()}})
+		}()
+	}
+	wg.Wait()
+	assert.True(t, isInit.Load())
 }
