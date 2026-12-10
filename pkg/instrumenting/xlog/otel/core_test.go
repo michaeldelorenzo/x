@@ -1,0 +1,334 @@
+package otel
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"google.golang.org/protobuf/proto"
+
+	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+)
+
+// exportRequest is one OTLP/HTTP request received by collector.
+type exportRequest struct {
+	path    string
+	headers http.Header
+	body    *collogspb.ExportLogsServiceRequest
+}
+
+// collector is an OTLP/HTTP logs receiver backed by httptest.Server.
+type collector struct {
+	*httptest.Server
+
+	mu       sync.Mutex
+	requests []exportRequest
+}
+
+func newCollector(t *testing.T) *collector {
+	t.Helper()
+
+	c := &collector{}
+	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		req := &collogspb.ExportLogsServiceRequest{}
+		if err := proto.Unmarshal(raw, req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		c.mu.Lock()
+		c.requests = append(c.requests, exportRequest{path: r.URL.Path, headers: r.Header.Clone(), body: req})
+		c.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		out, _ := proto.Marshal(&collogspb.ExportLogsServiceResponse{})
+		_, _ = w.Write(out)
+	}))
+	t.Cleanup(c.Close)
+
+	return c
+}
+
+func (c *collector) Requests() []exportRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]exportRequest(nil), c.requests...)
+}
+
+// records returns every log record received, with its resource attributes.
+func (c *collector) records() ([]*logspb.LogRecord, []map[string]*commonpb.AnyValue) {
+	var recs []*logspb.LogRecord
+	var resources []map[string]*commonpb.AnyValue
+	for _, req := range c.Requests() {
+		for _, rl := range req.body.ResourceLogs {
+			res := attrMap(rl.GetResource().GetAttributes())
+			for _, sl := range rl.ScopeLogs {
+				for _, lr := range sl.LogRecords {
+					recs = append(recs, lr)
+					resources = append(resources, res)
+				}
+			}
+		}
+	}
+	return recs, resources
+}
+
+func attrMap(kvs []*commonpb.KeyValue) map[string]*commonpb.AnyValue {
+	m := make(map[string]*commonpb.AnyValue, len(kvs))
+	for _, kv := range kvs {
+		m[kv.Key] = kv.Value
+	}
+	return m
+}
+
+func baseConfig(endpointURL string) *Config {
+	return &Config{
+		EndpointURL: endpointURL,
+		ServiceName: "my-service",
+		// Long enough that nothing is exported until a flush.
+		ExportInterval: time.Hour,
+	}
+}
+
+func TestNewCorePostHogShapedExport(t *testing.T) {
+	c := newCollector(t)
+
+	conf := baseConfig(c.URL + "/i/v1/logs")
+	conf.Headers = map[string]string{"Authorization": "Bearer phc_test"}
+	conf.ServiceVersion = "1.2.3"
+	conf.Environment = "production"
+	conf.Attributes = map[string]string{"team": "core", "service.name": "overridden"}
+
+	core, shutdown, err := NewCore(context.Background(), conf)
+	require.NoError(t, err)
+
+	logger := zap.New(core).Named("my-service").With(zap.String("service", "my-service"))
+	logger.Debug("dropped by threshold")
+	logger.Info("hello",
+		zap.String("s", "v"),
+		zap.Int("n", 42),
+		zap.Bool("b", true),
+		zap.Float64("f", 1.5),
+		zap.Error(errors.New("boom")),
+	)
+	logger.Warn("careful")
+
+	assert.Empty(t, c.Requests(), "nothing should be exported before a flush")
+	require.NoError(t, shutdown(context.Background()))
+
+	reqs := c.Requests()
+	require.NotEmpty(t, reqs)
+	for _, r := range reqs {
+		assert.Equal(t, "/i/v1/logs", r.path)
+		assert.Equal(t, "Bearer phc_test", r.headers.Get("Authorization"))
+		assert.Equal(t, "application/x-protobuf", r.headers.Get("Content-Type"))
+	}
+
+	recs, resources := c.records()
+	require.Len(t, recs, 2)
+
+	info := recs[0]
+	assert.Equal(t, "hello", info.GetBody().GetStringValue())
+	assert.Equal(t, logspb.SeverityNumber_SEVERITY_NUMBER_INFO, info.SeverityNumber)
+	assert.Equal(t, "info", info.SeverityText)
+
+	attrs := attrMap(info.Attributes)
+	assert.Equal(t, "v", attrs["s"].GetStringValue())
+	assert.Equal(t, int64(42), attrs["n"].GetIntValue())
+	assert.True(t, attrs["b"].GetBoolValue())
+	assert.Equal(t, 1.5, attrs["f"].GetDoubleValue())
+	assert.Equal(t, "boom", attrs["exception.message"].GetStringValue())
+	assert.Equal(t, "my-service", attrs["service"].GetStringValue(), "fields added with With are exported")
+
+	assert.Equal(t, logspb.SeverityNumber_SEVERITY_NUMBER_WARN, recs[1].SeverityNumber)
+
+	res := resources[0]
+	assert.Equal(t, "my-service", res["service.name"].GetStringValue(), "ServiceName wins over Attributes")
+	assert.Equal(t, "1.2.3", res["service.version"].GetStringValue())
+	assert.Equal(t, "production", res["deployment.environment.name"].GetStringValue())
+	assert.Equal(t, "core", res["team"].GetStringValue())
+	assert.Contains(t, res, "telemetry.sdk.language", "SDK default resource is merged in")
+}
+
+func TestNewCoreDefaultPath(t *testing.T) {
+	for _, suffix := range []string{"", "/"} {
+		t.Run("suffix="+suffix, func(t *testing.T) {
+			c := newCollector(t)
+
+			core, shutdown, err := NewCore(context.Background(), baseConfig(c.URL+suffix))
+			require.NoError(t, err)
+
+			zap.New(core).Info("hello")
+			require.NoError(t, shutdown(context.Background()))
+
+			reqs := c.Requests()
+			require.Len(t, reqs, 1)
+			assert.Equal(t, DefaultURLPath, reqs[0].path)
+		})
+	}
+}
+
+func TestNewCoreLevelThreshold(t *testing.T) {
+	c := newCollector(t)
+
+	conf := baseConfig(c.URL)
+	conf.Level = zapcore.ErrorLevel
+	core, shutdown, err := NewCore(context.Background(), conf)
+	require.NoError(t, err)
+
+	assert.False(t, core.Enabled(zapcore.WarnLevel))
+	assert.True(t, core.Enabled(zapcore.ErrorLevel))
+
+	logger := zap.New(core)
+	logger.Info("info")
+	logger.Warn("warn")
+	logger.Error("error")
+	require.NoError(t, shutdown(context.Background()))
+
+	recs, _ := c.records()
+	require.Len(t, recs, 1)
+	assert.Equal(t, "error", recs[0].GetBody().GetStringValue())
+}
+
+func TestNewCoreFlushesFatalWithoutShutdown(t *testing.T) {
+	c := newCollector(t)
+
+	core, shutdown, err := NewCore(context.Background(), baseConfig(c.URL))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = shutdown(context.Background()) })
+
+	// Replace os.Exit with a panic so the test survives the Fatal call.
+	logger := zap.New(core, zap.WithFatalHook(zapcore.WriteThenPanic))
+	assert.Panics(t, func() { logger.Fatal("going down") })
+
+	// No Shutdown or Sync call: the core must have flushed inside Write.
+	recs, _ := c.records()
+	require.Len(t, recs, 1)
+	assert.Equal(t, "going down", recs[0].GetBody().GetStringValue())
+	assert.Equal(t, logspb.SeverityNumber_SEVERITY_NUMBER_FATAL3, recs[0].SeverityNumber)
+}
+
+func TestCoreSyncFlushes(t *testing.T) {
+	c := newCollector(t)
+
+	core, shutdown, err := NewCore(context.Background(), baseConfig(c.URL))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = shutdown(context.Background()) })
+
+	logger := zap.New(core)
+	logger.Info("hello")
+	assert.Empty(t, c.Requests())
+
+	require.NoError(t, logger.Sync())
+	recs, _ := c.records()
+	assert.Len(t, recs, 1)
+}
+
+func TestCoreWithKeepsThresholdAndFields(t *testing.T) {
+	c := newCollector(t)
+
+	conf := baseConfig(c.URL)
+	conf.Level = zapcore.WarnLevel
+	core, shutdown, err := NewCore(context.Background(), conf)
+	require.NoError(t, err)
+
+	withCore := core.With([]zapcore.Field{zap.String("k", "v")})
+	assert.False(t, withCore.Enabled(zapcore.InfoLevel))
+
+	logger := zap.New(withCore)
+	logger.Info("dropped")
+	logger.Warn("kept")
+	require.NoError(t, shutdown(context.Background()))
+
+	recs, _ := c.records()
+	require.Len(t, recs, 1)
+	assert.Equal(t, "v", attrMap(recs[0].Attributes)["k"].GetStringValue())
+}
+
+func TestNewCoreBatchOptions(t *testing.T) {
+	c := newCollector(t)
+
+	conf := baseConfig(c.URL)
+	conf.ExportInterval = 10 * time.Millisecond
+	conf.ExportTimeout = time.Second
+	conf.MaxQueueSize = 100
+	conf.MaxBatchSize = 10
+	core, shutdown, err := NewCore(context.Background(), conf)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = shutdown(context.Background()) })
+
+	zap.New(core).Info("hello")
+
+	// With a short interval the batch processor exports without a flush.
+	assert.Eventually(t, func() bool {
+		recs, _ := c.records()
+		return len(recs) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestNewCoreValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		conf    *Config
+		wantErr string
+	}{
+		{name: "nil config", conf: nil, wantErr: "config is nil"},
+		{name: "missing service name", conf: &Config{EndpointURL: "https://otlp.example.com"}, wantErr: "ServiceName is required"},
+		{name: "missing endpoint", conf: &Config{ServiceName: "svc"}, wantErr: "EndpointURL is required"},
+		{name: "unparseable", conf: &Config{ServiceName: "svc", EndpointURL: "https://bad host\x7f"}, wantErr: "invalid EndpointURL"},
+		{name: "missing scheme", conf: &Config{ServiceName: "svc", EndpointURL: "us.i.posthog.com/i/v1/logs"}, wantErr: "scheme must be http or https"},
+		{name: "unsupported scheme", conf: &Config{ServiceName: "svc", EndpointURL: "grpc://otlp.example.com"}, wantErr: "scheme must be http or https"},
+		{name: "empty host", conf: &Config{ServiceName: "svc", EndpointURL: "https:///v1/logs"}, wantErr: "must include a host"},
+		{name: "query token", conf: &Config{ServiceName: "svc", EndpointURL: "https://us.i.posthog.com/i/v1/logs?token=phc_x"}, wantErr: "must not contain a query string"},
+		{name: "empty query", conf: &Config{ServiceName: "svc", EndpointURL: "https://us.i.posthog.com/i/v1/logs?"}, wantErr: "must not contain a query string"},
+		{name: "userinfo", conf: &Config{ServiceName: "svc", EndpointURL: "https://user:pass@otlp.example.com"}, wantErr: "must not contain credentials"},
+		{name: "fragment", conf: &Config{ServiceName: "svc", EndpointURL: "https://otlp.example.com/v1/logs#x"}, wantErr: "must not contain a fragment"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, shutdown, err := NewCore(context.Background(), tt.conf)
+			require.Error(t, err)
+			assert.True(t, strings.Contains(err.Error(), tt.wantErr), "error %q should contain %q", err, tt.wantErr)
+			assert.Nil(t, core)
+			assert.Nil(t, shutdown)
+		})
+	}
+}
+
+func TestValidateEndpoint(t *testing.T) {
+	tests := []struct {
+		url  string
+		want endpoint
+	}{
+		{url: "https://us.i.posthog.com/i/v1/logs", want: endpoint{host: "us.i.posthog.com", path: "/i/v1/logs"}},
+		{url: "https://eu.i.posthog.com/i/v1/logs", want: endpoint{host: "eu.i.posthog.com", path: "/i/v1/logs"}},
+		{url: "http://localhost:4318", want: endpoint{host: "localhost:4318", path: DefaultURLPath, insecure: true}},
+		{url: "https://otlp.example.com/", want: endpoint{host: "otlp.example.com", path: DefaultURLPath}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			got, err := (&Config{ServiceName: "svc", EndpointURL: tt.url}).validate()
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
