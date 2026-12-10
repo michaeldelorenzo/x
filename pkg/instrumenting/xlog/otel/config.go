@@ -17,8 +17,10 @@ type Config struct {
 	// EndpointURL is the full URL of the OTLP/HTTP logs endpoint, including
 	// scheme and path, e.g. "https://us.i.posthog.com/i/v1/logs" or
 	// "http://localhost:4318/v1/logs". Required. An "http://" scheme
-	// disables TLS (local collectors only). If the URL has no path,
-	// DefaultURLPath is used.
+	// disables TLS for any host, which suits a local or in-cluster collector.
+	// Headers (including any Authorization token) are then sent in
+	// plaintext, so use "https://" for anything that crosses an untrusted
+	// network. If the URL has no path, DefaultURLPath is used.
 	EndpointURL string
 
 	// Headers are sent with every export, e.g.

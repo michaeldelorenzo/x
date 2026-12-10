@@ -15,6 +15,8 @@ package otel
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"time"
 
 	"go.opentelemetry.io/contrib/bridges/otelzap"
@@ -56,12 +58,10 @@ func NewCore(ctx context.Context, conf *Config) (zapcore.Core, func(context.Cont
 	// OTEL_EXPORTER_OTLP_* endpoint and insecure environment variables.
 	exporterOpts := []otlploghttp.Option{
 		otlploghttp.WithEndpointURL(endpointURL.String()),
+		otlploghttp.WithHTTPClient(newHTTPClient(conf.ExportTimeout)),
 	}
 	if len(conf.Headers) > 0 {
 		exporterOpts = append(exporterOpts, otlploghttp.WithHeaders(conf.Headers))
-	}
-	if conf.ExportTimeout > 0 {
-		exporterOpts = append(exporterOpts, otlploghttp.WithTimeout(conf.ExportTimeout))
 	}
 
 	exporter, err := otlploghttp.New(ctx, exporterOpts...)
@@ -75,6 +75,46 @@ func NewCore(ctx context.Context, conf *Config) (zapcore.Core, func(context.Cont
 	)
 
 	return newCore(provider, conf.Level), provider.Shutdown, nil
+}
+
+// defaultHTTPTimeout matches the otlploghttp exporter's default timeout.
+const defaultHTTPTimeout = 10 * time.Second
+
+// newHTTPClient returns the HTTP client used for exports. It refuses to follow
+// redirects: Go forwards the Authorization header on a same-host redirect even
+// from https to http, so following one could send credentials in plaintext. An
+// OTLP endpoint has no reason to redirect, so a 3xx is reported as a failed
+// export instead.
+//
+// Passing a client to the exporter means the OTEL_EXPORTER_OTLP_TIMEOUT and
+// OTEL_EXPORTER_OTLP_CERTIFICATE environment variables are not used.
+func newHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+
+	// Built explicitly, mirroring net/http's DefaultTransport, rather than
+	// cloned from http.DefaultTransport, which another package may replace.
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // newResource builds the resource describing the service. The SDK defaults

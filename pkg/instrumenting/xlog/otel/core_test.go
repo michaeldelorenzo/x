@@ -365,11 +365,51 @@ func TestNewCoreHTTPSIsNotDowngradedByEnv(t *testing.T) {
 	require.NoError(t, err)
 
 	zap.New(core).Info("hello")
-	// The TLS handshake against a plaintext server fails, so the export
-	// errors; what matters is that nothing arrived in plaintext.
-	_ = shutdown(context.Background())
 
+	// The export is attempted over TLS, and the handshake against a plaintext
+	// server fails. The error proves an attempt happened; the empty request
+	// list proves nothing was sent in plaintext.
+	err = shutdown(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "HTTP response to HTTPS client")
 	assert.Empty(t, c.Requests(), "export must not be sent over plaintext HTTP")
+}
+
+func TestNewCoreDoesNotFollowRedirects(t *testing.T) {
+	var mu sync.Mutex
+	var followed []http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/logs" {
+			// 307 keeps the method and body; Go would also forward the
+			// Authorization header because the host is unchanged.
+			http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+			return
+		}
+		mu.Lock()
+		followed = append(followed, r.Header.Clone())
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	conf := baseConfig(srv.URL + "/v1/logs")
+	conf.Headers = map[string]string{"Authorization": "Bearer phc_secret"}
+	core, shutdown, err := NewCore(context.Background(), conf)
+	require.NoError(t, err)
+
+	zap.New(core).Info("hello")
+	err = shutdown(context.Background())
+	require.Error(t, err, "a redirect is reported as a failed export")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Empty(t, followed, "the exporter must not follow redirects")
+}
+
+func TestNewHTTPClient(t *testing.T) {
+	assert.Equal(t, defaultHTTPTimeout, newHTTPClient(0).Timeout)
+	assert.Equal(t, 3*time.Second, newHTTPClient(3*time.Second).Timeout)
+	assert.ErrorIs(t, newHTTPClient(0).CheckRedirect(nil, nil), http.ErrUseLastResponse)
 }
 
 func TestNewCoreDoesNotFlushDPanic(t *testing.T) {
