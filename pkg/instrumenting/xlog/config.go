@@ -68,6 +68,15 @@ type Config struct {
 
 	// Deprecated: NRClient is deprecated. Use NewRelic field instead.
 	NRClient *NewRelicClient
+
+	// ExtraCores are teed into the logger alongside the stdout core and the
+	// optional upstream provider core, e.g. the core returned by
+	// xlog/otel.NewCore. They are independent of LogUpstream and Provider.
+	//
+	// Level acts as a floor for every extra core: an extra core never
+	// receives entries below Level (so "silent" silences them too), but it
+	// may apply a stricter threshold of its own. Nil entries are ignored.
+	ExtraCores []zapcore.Core
 }
 
 // setLogger sets our global logger based on the provided configuration
@@ -83,20 +92,23 @@ func setLogger(conf *Config) *zap.SugaredLogger {
 		}
 
 		// Our default core for stdout writes
-		consoleCore := getStdOutCore(conf)
+		cores := []zapcore.Core{getStdOutCore(conf)}
 
-		// If LogUpstream is true and we have a valid provider, use multicore
+		// If LogUpstream is true and we have a valid provider, add our
+		// custom upstream core
 		if provider != nil && provider.IsValid() {
-			// Our custom upstream core which encodes upstream
-			upstreamCore := getUpstreamCore(conf, provider)
-			// Our multicore core which encodes to both console & upstream
-			core := zapcore.NewTee(consoleCore, upstreamCore)
-			// Our logger, initialized with our multicore core
-			logger = zap.New(core).Named(conf.AppName).Sugar()
-		} else {
-			// Otherwise simply use our console core
-			logger = zap.New(consoleCore).Named(conf.AppName).Sugar()
+			cores = append(cores, getUpstreamCore(conf, provider))
 		}
+
+		// Additional sinks, each gated by our configured level
+		level := logLevelFromConfig(conf)
+		for _, c := range conf.ExtraCores {
+			if c != nil {
+				cores = append(cores, newLevelGateCore(c, level))
+			}
+		}
+
+		logger = zap.New(zapcore.NewTee(cores...)).Named(conf.AppName).Sugar()
 
 		// Set our base fields
 		logger = logger.With(
