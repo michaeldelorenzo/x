@@ -279,6 +279,7 @@ Configuration notes:
 - `ExportInterval`, `ExportTimeout`, `MaxQueueSize` and `MaxBatchSize` tune batching. Zero values use the SDK defaults.
 - `Panic` and `Fatal` entries are flushed immediately (with a 2 second timeout), so they are exported even though the process is about to exit. Other entries, `DPanic` included, are exported in batches.
 - The OTel `LoggerProvider` is kept private to the core. The package never sets global OTel state. Export errors go to the OTel error handler, which writes to stderr by default.
+- Severity follows the official zap bridge (Debug, Info, Warn and Error map to the matching OTel severities; Panic and Fatal map to `FATAL2` and `FATAL3`), except `DPanic`. In production `DPanic` doesn't crash, so it is exported as `ERROR4`, the highest error severity, instead of `FATAL`, which OTel reserves for crashes. Its severity text stays `dpanic`.
 - Each record's instrumentation scope is the zap logger name, which `xlog` sets to `AppName`.
 
 ### Sending logs to PostHog

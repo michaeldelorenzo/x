@@ -471,5 +471,44 @@ func TestNewCoreDoesNotFlushDPanic(t *testing.T) {
 	require.NoError(t, shutdown(context.Background()))
 	recs, _ := c.records()
 	require.Len(t, recs, 1)
-	assert.Equal(t, logspb.SeverityNumber_SEVERITY_NUMBER_FATAL, recs[0].SeverityNumber)
+	// DPanic doesn't crash in production, so it is exported as the highest
+	// ERROR severity rather than FATAL, keeping its "dpanic" text.
+	assert.Equal(t, logspb.SeverityNumber_SEVERITY_NUMBER_ERROR4, recs[0].SeverityNumber)
+	assert.Equal(t, "dpanic", recs[0].SeverityText)
+}
+
+func TestSeverityMapping(t *testing.T) {
+	c := newCollector(t)
+
+	conf := baseConfig(c.URL)
+	conf.Level = zapcore.DebugLevel
+	core, shutdown, err := NewCore(context.Background(), conf)
+	require.NoError(t, err)
+
+	// Panic and Fatal would end the test; a recover-based hook lets their
+	// entries be written without exiting.
+	logger := zap.New(core, zap.WithFatalHook(zapcore.WriteThenPanic))
+	logger.Debug("debug")
+	logger.Info("info")
+	logger.Warn("warn")
+	logger.Error("error")
+	logger.DPanic("dpanic")
+	assert.Panics(t, func() { logger.Panic("panic") })
+	assert.Panics(t, func() { logger.Fatal("fatal") })
+	require.NoError(t, shutdown(context.Background()))
+
+	recs, _ := c.records()
+	got := map[string]logspb.SeverityNumber{}
+	for _, r := range recs {
+		got[r.SeverityText] = r.SeverityNumber
+	}
+	assert.Equal(t, map[string]logspb.SeverityNumber{
+		"debug":  logspb.SeverityNumber_SEVERITY_NUMBER_DEBUG,
+		"info":   logspb.SeverityNumber_SEVERITY_NUMBER_INFO,
+		"warn":   logspb.SeverityNumber_SEVERITY_NUMBER_WARN,
+		"error":  logspb.SeverityNumber_SEVERITY_NUMBER_ERROR,
+		"dpanic": logspb.SeverityNumber_SEVERITY_NUMBER_ERROR4,
+		"panic":  logspb.SeverityNumber_SEVERITY_NUMBER_FATAL2,
+		"fatal":  logspb.SeverityNumber_SEVERITY_NUMBER_FATAL3,
+	}, got)
 }

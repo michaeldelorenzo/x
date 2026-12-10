@@ -72,6 +72,9 @@ func NewCore(ctx context.Context, conf *Config) (zapcore.Core, func(context.Cont
 
 	provider := sdklog.NewLoggerProvider(
 		sdklog.WithResource(res),
+		// Must come before the batch processor so the export sees the
+		// adjusted severity.
+		sdklog.WithProcessor(dpanicSeverityProcessor{}),
 		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter, batchOptions(conf)...)),
 	)
 
