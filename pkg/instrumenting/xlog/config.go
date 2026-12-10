@@ -81,6 +81,12 @@ type Config struct {
 
 // setLogger sets our global logger based on the provided configuration
 func setLogger(conf *Config) *zap.SugaredLogger {
+	// The logger is built only once, so cores passed to a later Init are
+	// never used. Say so rather than silently dropping a log sink.
+	if isInit && len(conf.ExtraCores) > 0 {
+		log.Println("WARN: xlog is already initialized; ignoring ExtraCores passed to this Init call")
+	}
+
 	initOnce.Do(func() {
 		// Set our global config state
 		config = conf

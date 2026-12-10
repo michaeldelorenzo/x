@@ -214,6 +214,7 @@ func makeDBSegment(ctx context.Context) {
 - Every extra core receives the base fields (`service`, `hostname`, `version`, `commit_sha`) and any fields added with `.With(...)` or `xlog.LL`.
 - `Config.Level` is a floor for every extra core. An extra core never receives entries below it, so `Level: "silent"` silences extra cores too. An extra core can still apply a stricter threshold of its own.
 - `nil` entries are ignored, so cores can be appended conditionally.
+- The logger is built by the first `xlog.Init` call only. Pass `ExtraCores` to that call: cores passed to a later `Init` are ignored, with a warning on stderr.
 
 Some sinks buffer records. `zap.Logger.Sync()` does not flush those buffers, so register their shutdown funcs with `xlog.RegisterShutdown` and call `xlog.Shutdown` before the process exits. `Shutdown` runs the registered funcs in reverse registration order, runs each one at most once, and returns their errors joined.
 
@@ -275,9 +276,9 @@ Configuration notes:
 - `EndpointURL` is the full URL of the logs endpoint, including the path. If it has no path, `/v1/logs` is used. An `http://` URL disables TLS, which is only meant for local collectors.
 - Put credentials in `Headers`. `NewCore` rejects URLs that contain a query string or `user:password@`, because those end up in proxy and CDN access logs.
 - `ServiceName`, `ServiceVersion` and `Environment` become the `service.name`, `service.version` and `deployment.environment.name` resource attributes. `Attributes` adds more resource attributes. The SDK defaults, including `OTEL_RESOURCE_ATTRIBUTES`, are merged in underneath.
-- Explicit settings override the `OTEL_EXPORTER_OTLP_*` environment variables.
+- `EndpointURL` and `Headers` override the `OTEL_EXPORTER_OTLP_*` environment variables. TLS always follows the `EndpointURL` scheme, so `OTEL_EXPORTER_OTLP_INSECURE` cannot downgrade an `https://` endpoint to plaintext.
 - `ExportInterval`, `ExportTimeout`, `MaxQueueSize` and `MaxBatchSize` tune batching. Zero values use the SDK defaults.
-- `DPanic`, `Panic` and `Fatal` entries are flushed immediately (with a 2 second timeout), so they are exported even though `Fatal` exits the process.
+- `Panic` and `Fatal` entries are flushed immediately (with a 2 second timeout), so they are exported even though the process is about to exit. Other entries, `DPanic` included, are exported in batches.
 - The OTel `LoggerProvider` is kept private to the core. The package never sets global OTel state. Export errors go to the OTel error handler, which writes to stderr by default.
 - Each record's instrumentation scope is the zap logger name, which `xlog` sets to `AppName`.
 

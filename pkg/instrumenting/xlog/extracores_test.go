@@ -1,7 +1,10 @@
 package xlog
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"os"
 	"sync"
 	"testing"
 
@@ -150,4 +153,22 @@ func TestLevelGateCore(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, "error", entries[0].Message)
 	assert.Equal(t, "v", entries[0].ContextMap()["k"])
+}
+
+func TestInitAgainWithExtraCoresWarns(t *testing.T) {
+	resetGlobalLogger(t)
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	Init(&Config{AppName: "svc"})
+	assert.Empty(t, buf.String())
+
+	core, logs := observer.New(zapcore.DebugLevel)
+	Init(&Config{AppName: "svc", ExtraCores: []zapcore.Core{core}})
+	assert.Contains(t, buf.String(), "ignoring ExtraCores")
+
+	L().Info("hello")
+	assert.Zero(t, logs.Len(), "cores passed to a later Init are not used")
 }
