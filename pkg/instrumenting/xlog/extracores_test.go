@@ -5,6 +5,7 @@ import (
 	"context"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -188,4 +189,48 @@ func TestConcurrentInit(t *testing.T) {
 	}
 	wg.Wait()
 	assert.True(t, isInit.Load())
+}
+
+func TestConcurrentInitLosersWarn(t *testing.T) {
+	resetGlobalLogger(t)
+
+	var buf syncBuffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	const n = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			Init(&Config{AppName: "svc", ExtraCores: []zapcore.Core{zapcore.NewNopCore()}})
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	// Exactly one call builds the logger; every other call drops its cores
+	// and must say so, whether it ran before or after the winner finished.
+	assert.Equal(t, n-1, strings.Count(buf.String(), "ignoring ExtraCores"))
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent writes.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

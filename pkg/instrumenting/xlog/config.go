@@ -83,13 +83,10 @@ type Config struct {
 
 // setLogger sets our global logger based on the provided configuration
 func setLogger(conf *Config) *zap.SugaredLogger {
-	// The logger is built only once, so cores passed to a later Init are
-	// never used. Say so rather than silently dropping a log sink.
-	if isInit.Load() && len(conf.ExtraCores) > 0 {
-		log.Println("WARN: xlog is already initialized; ignoring ExtraCores passed to this Init call")
-	}
-
+	ranInit := false
 	initOnce.Do(func() {
+		ranInit = true
+
 		// Set our global config state
 		config = conf
 
@@ -132,6 +129,13 @@ func setLogger(conf *Config) *zap.SugaredLogger {
 
 		isInit.Store(true)
 	})
+
+	// The logger is built only once, so cores passed to any Init call that
+	// didn't build it (a later call, or one that lost a concurrent race) are
+	// never used. Say so rather than silently dropping a log sink.
+	if !ranInit && len(conf.ExtraCores) > 0 {
+		log.Println("WARN: xlog is already initialized; ignoring ExtraCores passed to this Init call")
+	}
 
 	//: If our log level is SilentLevel, we will append a custom hook to our logger.
 	if logLevelFromConfig(conf).String() == CustomLevelString(SilentLevel) {
