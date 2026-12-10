@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -15,8 +16,9 @@ import (
 	"github.com/michaeldelorenzo/x/pkg/instrumenting/xlog/types"
 )
 
-// isInit maintains logger init state
-var isInit bool
+// isInit maintains logger init state. It is atomic because Init and L may be
+// called concurrently.
+var isInit atomic.Bool
 
 // config maintains a valid configuration state
 var config *Config
@@ -68,11 +70,23 @@ type Config struct {
 
 	// Deprecated: NRClient is deprecated. Use NewRelic field instead.
 	NRClient *NewRelicClient
+
+	// ExtraCores are teed into the logger alongside the stdout core and the
+	// optional upstream provider core, e.g. the core returned by
+	// xlog/otel.NewCore. They are independent of LogUpstream and Provider.
+	//
+	// Level acts as a floor for every extra core: an extra core never
+	// receives entries below Level (so "silent" silences them too), but it
+	// may apply a stricter threshold of its own. Nil entries are ignored.
+	ExtraCores []zapcore.Core
 }
 
 // setLogger sets our global logger based on the provided configuration
 func setLogger(conf *Config) *zap.SugaredLogger {
+	ranInit := false
 	initOnce.Do(func() {
+		ranInit = true
+
 		// Set our global config state
 		config = conf
 
@@ -83,20 +97,23 @@ func setLogger(conf *Config) *zap.SugaredLogger {
 		}
 
 		// Our default core for stdout writes
-		consoleCore := getStdOutCore(conf)
+		cores := []zapcore.Core{getStdOutCore(conf)}
 
-		// If LogUpstream is true and we have a valid provider, use multicore
+		// If LogUpstream is true and we have a valid provider, add our
+		// custom upstream core
 		if provider != nil && provider.IsValid() {
-			// Our custom upstream core which encodes upstream
-			upstreamCore := getUpstreamCore(conf, provider)
-			// Our multicore core which encodes to both console & upstream
-			core := zapcore.NewTee(consoleCore, upstreamCore)
-			// Our logger, initialized with our multicore core
-			logger = zap.New(core).Named(conf.AppName).Sugar()
-		} else {
-			// Otherwise simply use our console core
-			logger = zap.New(consoleCore).Named(conf.AppName).Sugar()
+			cores = append(cores, getUpstreamCore(conf, provider))
 		}
+
+		// Additional sinks, each gated by our configured level
+		level := logLevelFromConfig(conf)
+		for _, c := range conf.ExtraCores {
+			if c != nil {
+				cores = append(cores, newLevelGateCore(c, level))
+			}
+		}
+
+		logger = zap.New(zapcore.NewTee(cores...)).Named(conf.AppName).Sugar()
 
 		// Set our base fields
 		logger = logger.With(
@@ -110,8 +127,15 @@ func setLogger(conf *Config) *zap.SugaredLogger {
 			conf.GitHash,
 		)
 
-		isInit = true
+		isInit.Store(true)
 	})
+
+	// The logger is built only once, so cores passed to any Init call that
+	// didn't build it (a later call, or one that lost a concurrent race) are
+	// never used. Say so rather than silently dropping a log sink.
+	if !ranInit && len(conf.ExtraCores) > 0 {
+		log.Println("WARN: xlog is already initialized; ignoring ExtraCores passed to this Init call")
+	}
 
 	//: If our log level is SilentLevel, we will append a custom hook to our logger.
 	if logLevelFromConfig(conf).String() == CustomLevelString(SilentLevel) {

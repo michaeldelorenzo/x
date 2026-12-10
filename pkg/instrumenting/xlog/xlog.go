@@ -106,7 +106,7 @@ func Init(conf *Config) *zap.SugaredLogger {
 // If the global logger has not been initialized, a sensibly
 // configured logger is initialized and a copy returned.
 func L() *zap.SugaredLogger {
-	if !isInit {
+	if !isInit.Load() {
 		return getDefaultLogger()
 	}
 
