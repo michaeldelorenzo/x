@@ -1,3 +1,9 @@
+## [1.2.0](https://github.com/michaeldelorenzo/x/compare/v1.1.7...v1.2.0) (2026-12-10)
+
+### Features
+
+* **xlog:** ExtraCores + OpenTelemetry (OTLP) logs sink ([#16](https://github.com/michaeldelorenzo/x/issues/16)) ([0a0cd1e](https://github.com/michaeldelorenzo/x/commit/0a0cd1e3016360d3615871e5883cf3ea45c12e0e))
+
 ## [1.1.7](https://github.com/michaeldelorenzo/x/compare/v1.1.6...v1.1.7) (2026-10-09)
 
 ### Bug Fixes
