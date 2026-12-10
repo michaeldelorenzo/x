@@ -41,17 +41,21 @@ const fatalFlushTimeout = 2 * time.Second
 // Call the shutdown func (or register it with xlog.RegisterShutdown) before
 // the process exits.
 func NewCore(ctx context.Context, conf *Config) (zapcore.Core, func(context.Context) error, error) {
-	ep, err := conf.validate()
+	endpointURL, err := conf.validate()
 	if err != nil {
 		return nil, nil, err
 	}
 
-	exporterOpts := []otlploghttp.Option{
-		otlploghttp.WithEndpoint(ep.host),
-		otlploghttp.WithURLPath(ep.path),
+	// Build the resource first so an error here doesn't leak an exporter.
+	res, err := newResource(conf)
+	if err != nil {
+		return nil, nil, err
 	}
-	if ep.insecure {
-		exporterOpts = append(exporterOpts, otlploghttp.WithInsecure())
+
+	// WithEndpointURL sets host, path and TLS from the URL, overriding the
+	// OTEL_EXPORTER_OTLP_* endpoint and insecure environment variables.
+	exporterOpts := []otlploghttp.Option{
+		otlploghttp.WithEndpointURL(endpointURL.String()),
 	}
 	if len(conf.Headers) > 0 {
 		exporterOpts = append(exporterOpts, otlploghttp.WithHeaders(conf.Headers))
@@ -61,11 +65,6 @@ func NewCore(ctx context.Context, conf *Config) (zapcore.Core, func(context.Cont
 	}
 
 	exporter, err := otlploghttp.New(ctx, exporterOpts...)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	res, err := newResource(conf)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -166,15 +165,17 @@ func (c *core) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.Check
 	return ce
 }
 
-// Write emits the entry, and flushes immediately for DPanic, Panic and Fatal
-// entries. zap does not call Sync on cores before os.Exit, so a core has to
-// flush itself here (as zap's own ioCore does) or the entry is lost.
+// Write emits the entry, and flushes immediately for Panic and Fatal entries.
+// zap does not call Sync on cores before os.Exit, so a core has to flush
+// itself here or the entry is lost. DPanic is not flushed: in production it
+// does not crash, and a synchronous flush would stall the caller whenever the
+// backend is slow.
 func (c *core) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 	if err := c.inner.Write(ent, fields); err != nil {
 		return err
 	}
 
-	if ent.Level > zapcore.ErrorLevel {
+	if ent.Level >= zapcore.PanicLevel {
 		// Since the program may be crashing, flush. Errors are reported
 		// through the OTel error handler and are not worth failing on.
 		_ = c.Sync()

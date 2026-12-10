@@ -50,56 +50,49 @@ type Config struct {
 	MaxBatchSize   int
 }
 
-// endpoint is a validated EndpointURL split into exporter options.
-type endpoint struct {
-	host     string
-	path     string
-	insecure bool
-}
-
-// validate checks conf and returns the parsed endpoint.
-func (conf *Config) validate() (endpoint, error) {
+// validate checks conf and returns the normalized endpoint URL: the
+// configured URL with DefaultURLPath filled in when it has no path.
+//
+// The result is passed to otlploghttp.WithEndpointURL, which derives TLS from
+// the scheme. That matters: with WithEndpoint, an https URL could still be
+// downgraded to plaintext by OTEL_EXPORTER_OTLP_INSECURE or an http://
+// OTEL_EXPORTER_OTLP_ENDPOINT, sending the Authorization header in clear.
+func (conf *Config) validate() (*url.URL, error) {
 	if conf == nil {
-		return endpoint{}, errors.New("xlog/otel: config is nil")
+		return nil, errors.New("xlog/otel: config is nil")
 	}
 	if conf.ServiceName == "" {
-		return endpoint{}, errors.New("xlog/otel: ServiceName is required")
+		return nil, errors.New("xlog/otel: ServiceName is required")
 	}
 	if conf.EndpointURL == "" {
-		return endpoint{}, errors.New("xlog/otel: EndpointURL is required")
+		return nil, errors.New("xlog/otel: EndpointURL is required")
 	}
 
 	u, err := url.Parse(conf.EndpointURL)
 	if err != nil {
-		return endpoint{}, fmt.Errorf("xlog/otel: invalid EndpointURL: %w", err)
+		return nil, fmt.Errorf("xlog/otel: invalid EndpointURL: %w", err)
 	}
 
-	var ep endpoint
-	switch u.Scheme {
-	case "https":
-	case "http":
-		ep.insecure = true
-	default:
-		return endpoint{}, fmt.Errorf("xlog/otel: EndpointURL scheme must be http or https, got %q", u.Scheme)
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return nil, fmt.Errorf("xlog/otel: EndpointURL scheme must be http or https, got %q", u.Scheme)
 	}
 	if u.Host == "" {
-		return endpoint{}, errors.New("xlog/otel: EndpointURL must include a host")
+		return nil, errors.New("xlog/otel: EndpointURL must include a host")
 	}
 	if u.User != nil {
-		return endpoint{}, errors.New("xlog/otel: EndpointURL must not contain credentials; use Headers instead")
+		return nil, errors.New("xlog/otel: EndpointURL must not contain credentials; use Headers instead")
 	}
 	if u.RawQuery != "" || u.ForceQuery {
-		return endpoint{}, errors.New("xlog/otel: EndpointURL must not contain a query string; pass tokens in Headers instead")
+		return nil, errors.New("xlog/otel: EndpointURL must not contain a query string; pass tokens in Headers instead")
 	}
 	if u.Fragment != "" {
-		return endpoint{}, errors.New("xlog/otel: EndpointURL must not contain a fragment")
+		return nil, errors.New("xlog/otel: EndpointURL must not contain a fragment")
 	}
 
-	ep.host = u.Host
-	ep.path = u.EscapedPath()
-	if ep.path == "" || ep.path == "/" {
-		ep.path = DefaultURLPath
+	if u.Path == "" || u.Path == "/" {
+		u.Path = DefaultURLPath
+		u.RawPath = ""
 	}
 
-	return ep, nil
+	return u, nil
 }

@@ -316,19 +316,74 @@ func TestNewCoreValidation(t *testing.T) {
 func TestValidateEndpoint(t *testing.T) {
 	tests := []struct {
 		url  string
-		want endpoint
+		want string
 	}{
-		{url: "https://us.i.posthog.com/i/v1/logs", want: endpoint{host: "us.i.posthog.com", path: "/i/v1/logs"}},
-		{url: "https://eu.i.posthog.com/i/v1/logs", want: endpoint{host: "eu.i.posthog.com", path: "/i/v1/logs"}},
-		{url: "http://localhost:4318", want: endpoint{host: "localhost:4318", path: DefaultURLPath, insecure: true}},
-		{url: "https://otlp.example.com/", want: endpoint{host: "otlp.example.com", path: DefaultURLPath}},
+		{url: "https://us.i.posthog.com/i/v1/logs", want: "https://us.i.posthog.com/i/v1/logs"},
+		{url: "https://eu.i.posthog.com/i/v1/logs", want: "https://eu.i.posthog.com/i/v1/logs"},
+		{url: "http://localhost:4318", want: "http://localhost:4318/v1/logs"},
+		{url: "https://otlp.example.com/", want: "https://otlp.example.com/v1/logs"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.url, func(t *testing.T) {
 			got, err := (&Config{ServiceName: "svc", EndpointURL: tt.url}).validate()
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.want, got.String())
 		})
 	}
+}
+
+func TestNewCoreEscapedPathIsNotDoubleEscaped(t *testing.T) {
+	c := newCollector(t)
+
+	core, shutdown, err := NewCore(context.Background(), baseConfig(c.URL+"/tenant%20a/v1/logs"))
+	require.NoError(t, err)
+
+	zap.New(core).Info("hello")
+	require.NoError(t, shutdown(context.Background()))
+
+	reqs := c.Requests()
+	require.Len(t, reqs, 1)
+	assert.Equal(t, "/tenant a/v1/logs", reqs[0].path)
+}
+
+func TestNewCoreHTTPSIsNotDowngradedByEnv(t *testing.T) {
+	// A plaintext server: if the exporter is (wrongly) downgraded to HTTP it
+	// will receive the export, Authorization header included.
+	c := newCollector(t)
+	httpsURL := "https://" + strings.TrimPrefix(c.URL, "http://") + "/v1/logs"
+
+	t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "true")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_INSECURE", "true")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", c.URL)
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", c.URL+"/v1/logs")
+
+	conf := baseConfig(httpsURL)
+	conf.Headers = map[string]string{"Authorization": "Bearer phc_secret"}
+	conf.ExportTimeout = time.Second
+	core, shutdown, err := NewCore(context.Background(), conf)
+	require.NoError(t, err)
+
+	zap.New(core).Info("hello")
+	// The TLS handshake against a plaintext server fails, so the export
+	// errors; what matters is that nothing arrived in plaintext.
+	_ = shutdown(context.Background())
+
+	assert.Empty(t, c.Requests(), "export must not be sent over plaintext HTTP")
+}
+
+func TestNewCoreDoesNotFlushDPanic(t *testing.T) {
+	c := newCollector(t)
+
+	core, shutdown, err := NewCore(context.Background(), baseConfig(c.URL))
+	require.NoError(t, err)
+
+	// Production loggers do not panic on DPanic.
+	zap.New(core).DPanic("odd but recoverable")
+	assert.Empty(t, c.Requests(), "DPanic must not trigger a synchronous flush")
+
+	require.NoError(t, shutdown(context.Background()))
+	recs, _ := c.records()
+	require.Len(t, recs, 1)
+	assert.Equal(t, logspb.SeverityNumber_SEVERITY_NUMBER_FATAL, recs[0].SeverityNumber)
 }
