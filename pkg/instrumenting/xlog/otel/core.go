@@ -15,6 +15,7 @@ package otel
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"time"
@@ -58,7 +59,7 @@ func NewCore(ctx context.Context, conf *Config) (zapcore.Core, func(context.Cont
 	// OTEL_EXPORTER_OTLP_* endpoint and insecure environment variables.
 	exporterOpts := []otlploghttp.Option{
 		otlploghttp.WithEndpointURL(endpointURL.String()),
-		otlploghttp.WithHTTPClient(newHTTPClient(conf.ExportTimeout)),
+		otlploghttp.WithHTTPClient(newHTTPClient(conf.ExportTimeout, conf.TLSConfig)),
 	}
 	if len(conf.Headers) > 0 {
 		exporterOpts = append(exporterOpts, otlploghttp.WithHeaders(conf.Headers))
@@ -87,8 +88,9 @@ const defaultHTTPTimeout = 10 * time.Second
 // export instead.
 //
 // Passing a client to the exporter means the OTEL_EXPORTER_OTLP_TIMEOUT and
-// OTEL_EXPORTER_OTLP_CERTIFICATE environment variables are not used.
-func newHTTPClient(timeout time.Duration) *http.Client {
+// OTEL_EXPORTER_OTLP_CERTIFICATE environment variables are not used; timeout
+// and tlsConfig (Config.ExportTimeout and Config.TLSConfig) replace them.
+func newHTTPClient(timeout time.Duration, tlsConfig *tls.Config) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
@@ -106,6 +108,9 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
+	}
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig.Clone()
 	}
 
 	return &http.Client{

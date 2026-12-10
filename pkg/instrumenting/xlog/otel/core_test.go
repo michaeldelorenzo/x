@@ -2,6 +2,8 @@ package otel
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net/http"
@@ -39,9 +41,20 @@ type collector struct {
 
 func newCollector(t *testing.T) *collector {
 	t.Helper()
+	return startCollector(t, false)
+}
+
+// newTLSCollector is newCollector served over HTTPS with a self-signed cert.
+func newTLSCollector(t *testing.T) *collector {
+	t.Helper()
+	return startCollector(t, true)
+}
+
+func startCollector(t *testing.T, useTLS bool) *collector {
+	t.Helper()
 
 	c := &collector{}
-	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -61,6 +74,11 @@ func newCollector(t *testing.T) *collector {
 		out, _ := proto.Marshal(&collogspb.ExportLogsServiceResponse{})
 		_, _ = w.Write(out)
 	}))
+	if useTLS {
+		c.StartTLS()
+	} else {
+		c.Start()
+	}
 	t.Cleanup(c.Close)
 
 	return c
@@ -300,6 +318,7 @@ func TestNewCoreValidation(t *testing.T) {
 		{name: "empty query", conf: &Config{ServiceName: "svc", EndpointURL: "https://us.i.posthog.com/i/v1/logs?"}, wantErr: "must not contain a query string"},
 		{name: "userinfo", conf: &Config{ServiceName: "svc", EndpointURL: "https://user:pass@otlp.example.com"}, wantErr: "must not contain credentials"},
 		{name: "fragment", conf: &Config{ServiceName: "svc", EndpointURL: "https://otlp.example.com/v1/logs#x"}, wantErr: "must not contain a fragment"},
+		{name: "TLSConfig with http", conf: &Config{ServiceName: "svc", EndpointURL: "http://localhost:4318", TLSConfig: &tls.Config{}}, wantErr: "TLSConfig is set but EndpointURL uses http"},
 	}
 
 	for _, tt := range tests {
@@ -407,9 +426,36 @@ func TestNewCoreDoesNotFollowRedirects(t *testing.T) {
 }
 
 func TestNewHTTPClient(t *testing.T) {
-	assert.Equal(t, defaultHTTPTimeout, newHTTPClient(0).Timeout)
-	assert.Equal(t, 3*time.Second, newHTTPClient(3*time.Second).Timeout)
-	assert.ErrorIs(t, newHTTPClient(0).CheckRedirect(nil, nil), http.ErrUseLastResponse)
+	assert.Equal(t, defaultHTTPTimeout, newHTTPClient(0, nil).Timeout)
+	assert.Equal(t, 3*time.Second, newHTTPClient(3*time.Second, nil).Timeout)
+	assert.ErrorIs(t, newHTTPClient(0, nil).CheckRedirect(nil, nil), http.ErrUseLastResponse)
+}
+
+func TestNewCoreTLSConfigTrustsPrivateCA(t *testing.T) {
+	c := newTLSCollector(t)
+
+	// Without TLSConfig the self-signed (private CA) cert is not trusted.
+	core, shutdown, err := NewCore(context.Background(), baseConfig(c.URL+"/v1/logs"))
+	require.NoError(t, err)
+	zap.New(core).Info("untrusted")
+	err = shutdown(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "certificate")
+	assert.Empty(t, c.Requests())
+
+	// With TLSConfig.RootCAs set to the private CA, the export succeeds.
+	roots := x509.NewCertPool()
+	roots.AddCert(c.Certificate())
+	conf := baseConfig(c.URL + "/v1/logs")
+	conf.TLSConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	core, shutdown, err = NewCore(context.Background(), conf)
+	require.NoError(t, err)
+	zap.New(core).Info("trusted")
+	require.NoError(t, shutdown(context.Background()))
+
+	recs, _ := c.records()
+	require.Len(t, recs, 1)
+	assert.Equal(t, "trusted", recs[0].GetBody().GetStringValue())
 }
 
 func TestNewCoreDoesNotFlushDPanic(t *testing.T) {

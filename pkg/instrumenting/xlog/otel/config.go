@@ -1,6 +1,7 @@
 package otel
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/url"
@@ -28,6 +29,13 @@ type Config struct {
 	// the URL: query strings and userinfo are rejected because they end up
 	// in proxy and CDN access logs.
 	Headers map[string]string
+
+	// TLSConfig, if set, is used for https endpoints, e.g. to trust a
+	// private CA through RootCAs or to present a client certificate. The
+	// OTEL_EXPORTER_OTLP_CERTIFICATE env vars are not read; set this
+	// instead. It must be nil for an http:// EndpointURL. The zero value
+	// uses the system's trusted roots.
+	TLSConfig *tls.Config
 
 	// ServiceName is set as the service.name resource attribute. Required.
 	ServiceName string
@@ -89,6 +97,9 @@ func (conf *Config) validate() (*url.URL, error) {
 	}
 	if u.Fragment != "" {
 		return nil, errors.New("xlog/otel: EndpointURL must not contain a fragment")
+	}
+	if conf.TLSConfig != nil && u.Scheme == "http" {
+		return nil, errors.New("xlog/otel: TLSConfig is set but EndpointURL uses http; use https")
 	}
 
 	if u.Path == "" || u.Path == "/" {
