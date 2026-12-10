@@ -3,6 +3,7 @@ package xlog
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 
@@ -221,4 +222,25 @@ func TestShutdownRunsFuncsRegisteredDuringInFlightRun(t *testing.T) {
 	default:
 		t.Fatal("func registered during an in-flight Shutdown was not run by the overlapping call")
 	}
+}
+
+func TestShutdownReleasesWaitersAfterGoexit(t *testing.T) {
+	resetShutdown(t)
+
+	RegisterShutdown(func(context.Context) error {
+		runtime.Goexit() // as t.FailNow or require would inside a func
+		return nil
+	})
+
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_ = Shutdown(context.Background())
+	}()
+	<-exited
+
+	// A later Shutdown must not wait on the run that never returned.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	assert.NoError(t, Shutdown(ctx))
 }

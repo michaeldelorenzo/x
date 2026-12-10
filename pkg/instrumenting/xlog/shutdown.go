@@ -74,14 +74,17 @@ func Shutdown(ctx context.Context) error {
 		shutdownDone = done
 		shutdownMu.Unlock()
 
-		err := runShutdownFuncs(context.WithValue(ctx, inShutdownKey{}, true), funcs)
+		// Deferred so waiters are released even if a func exits the
+		// goroutine via runtime.Goexit (e.g. t.FailNow), which skips
+		// the panic recovery in runShutdownFunc.
+		defer func() {
+			shutdownMu.Lock()
+			shutdownDone = nil
+			close(done)
+			shutdownMu.Unlock()
+		}()
 
-		shutdownMu.Lock()
-		shutdownDone = nil
-		close(done)
-		shutdownMu.Unlock()
-
-		return err
+		return runShutdownFuncs(context.WithValue(ctx, inShutdownKey{}, true), funcs)
 	}
 }
 
