@@ -1,3 +1,9 @@
+## [1.2.4](https://github.com/michaeldelorenzo/x/compare/v1.2.3...v1.2.4) (2026-12-29)
+
+### Bug Fixes
+
+* **deps:** bump go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp from 0.22.0 to 0.24.0 ([#20](https://github.com/michaeldelorenzo/x/issues/20)) ([91557f2](https://github.com/michaeldelorenzo/x/commit/91557f2023a47065188b1bc4765e4666adc1bc9b))
+
 ## [1.2.3](https://github.com/michaeldelorenzo/x/compare/v1.2.2...v1.2.3) (2026-12-11)
 
 ### Bug Fixes
