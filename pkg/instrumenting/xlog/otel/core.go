@@ -26,7 +26,7 @@ import (
 	"go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/resource"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.uber.org/zap/zapcore"
 )
 
@@ -140,9 +140,12 @@ func newResource(conf *Config) (*resource.Resource, error) {
 		attrs = append(attrs, semconv.DeploymentEnvironmentNameKey.String(conf.Environment))
 	}
 
+	// Schemaless, so the result takes the SDK's schema URL. Merge fails when
+	// two schema URLs differ, and the SDK's changes between releases, so
+	// setting one here would break NewCore whenever the SDK is upgraded.
 	return resource.Merge(
 		resource.Default(),
-		resource.NewWithAttributes(semconv.SchemaURL, attrs...),
+		resource.NewSchemaless(attrs...),
 	)
 }
 
